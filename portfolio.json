@@ -1,0 +1,48 @@
+{
+  "portfolio_name": "我的A股持仓",
+  "updated_at": "2026-05-13",
+  "stocks": [
+    {
+      "code": "600900.SH",
+      "name": "长江电力",
+      "quantity": 800,
+      "cost": 27.419,
+      "market": "上海A股"
+    },
+    {
+      "code": "603690.SH",
+      "name": "至纯科技",
+      "quantity": 700,
+      "cost": 31.242,
+      "market": "上海A股"
+    },
+    {
+      "code": "300182.SZ",
+      "name": "捷成股份",
+      "quantity": 400,
+      "cost": 8.105,
+      "market": "深圳A股"
+    },
+    {
+      "code": "603366.SH",
+      "name": "日出东方",
+      "quantity": 100,
+      "cost": 49.541,
+      "market": "上海A股"
+    },
+    {
+      "code": "600580.SH",
+      "name": "卧龙电驱",
+      "quantity": 700,
+      "cost": 46.437,
+      "market": "上海A股"
+    },
+    {
+      "code": "300098.SZ",
+      "name": "高新兴",
+      "quantity": 5300,
+      "cost": 6.213,
+      "market": "深圳A股"
+    }
+  ]
+}

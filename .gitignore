@@ -1,0 +1,15 @@
+# WorkBuddy 元数据
+.codebuddy/
+.workbuddy/
+
+# 生成报告目录
+reports/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 系统文件
+.DS_Store
+Thumbs.db
