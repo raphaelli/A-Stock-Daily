@@ -1,0 +1,28 @@
+{
+  "modules": {
+    "valuation": true,
+    "concept": true,
+    "fund_flow": true,
+    "margin": true,
+    "holders": true,
+    "dividends": true,
+    "lockup": true,
+    "dragon_tiger": true,
+    "f10_basic": true,
+    "block_trade": true,
+    "announcements": true,
+    "cls_telegraph": true,
+    "hot_stocks": true,
+    "industry_ranking": true,
+    "tech_indicators": true,
+    "kline_patterns": true,
+    "news_sentiment": true,
+    "fund_minute": true,
+    "mootdx_finance": true
+  },
+  "parameters": {
+    "news_count": 10,
+    "telegraph_count": 30,
+    "flow_days": 20
+  }
+}

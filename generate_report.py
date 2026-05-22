@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-generate_report.py — 综合持仓分析报告（v4 早晚报合并版）
-数据源：新浪财经 + 东方财富 + Tushare Pro + NeoData（多源冗余）
-包含：技术指标 + K线形态 + 波动特征 + 资金分级流向 + 板块情绪 + 资讯 + 关注重点
+generate_report.py — A-Stock-Daily 综合持仓分析报告（v6）
+数据源：新浪财经 + 东方财富 + Tushare Pro + NeoData + a-stock-data V3.1（多源冗余）
 """
 
 import json
@@ -23,6 +22,35 @@ if sys.platform == "win32":
 PORTFOLIO_FILE = Path(__file__).parent / "portfolio.json"
 REPORTS_DIR = Path(__file__).parent / "reports"
 REPORTS_DIR.mkdir(exist_ok=True)
+CONFIG_FILE = Path(__file__).parent / "report_config.json"
+
+def load_report_config():
+    """加载报告配置，不存在则返回默认全开"""
+    default = {
+        "modules": {k: True for k in [
+            "valuation","concept","fund_flow","margin","holders","dividends",
+            "lockup","dragon_tiger","f10_basic","block_trade","announcements",
+            "cls_telegraph","hot_stocks","industry_ranking",
+            "tech_indicators","kline_patterns","news_sentiment","fund_minute","mootdx_finance"
+        ]},
+        "parameters": {"news_count": 10, "telegraph_count": 30, "flow_days": 20}
+    }
+    try:
+        if CONFIG_FILE.exists():
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            # merge with defaults for backward compat
+            for k, v in default["modules"].items():
+                cfg.setdefault("modules", {}).setdefault(k, v)
+            for k, v in default["parameters"].items():
+                cfg.setdefault("parameters", {}).setdefault(k, v)
+            return cfg
+    except Exception:
+        pass
+    return default
+
+REPORT_CONFIG = load_report_config()
+CONFIG_MODULES = REPORT_CONFIG.get("modules", {})
 
 PYTHON = r"C:\Users\Administrator\.workbuddy\binaries\python\envs\default"
 
@@ -35,6 +63,19 @@ from tushare_data import (
     fetch_realtime_sina, fetch_daily_sina, fetch_sector_daily,
 )
 
+# a-stock-data V3.1 增强端点
+from astock_data import (
+    fetch_tencent_valuation, fetch_eastmoney_stock_info,
+    fetch_fund_flow_120d, fetch_fund_flow_minute,
+    fetch_margin_trading, fetch_block_trade,
+    fetch_holder_num_change, fetch_dividend_history,
+    fetch_lockup_expiry, fetch_industry_ranking,
+    fetch_dragon_tiger, fetch_baidu_concept,
+    fetch_cls_telegraph, fetch_cninfo_announcements,
+    fetch_ths_hot_reason, fetch_mootdx_finance,
+    normalize_code, fmt_yi, fmt_wan, safe_div,
+)
+
 STOCKS = []
 with open(PORTFOLIO_FILE, "r", encoding="utf-8") as f:
     _pf = json.load(f)
@@ -43,7 +84,6 @@ with open(PORTFOLIO_FILE, "r", encoding="utf-8") as f:
 # 个股所属板块映射（手动维护，用于匹配申万行业）
 STOCK_SECTOR = {
     "600900.SH": {"sector": "电力", "sw_keyword": "电力"},
-    "603690.SH": {"sector": "半导体设备", "sw_keyword": "电子"},
     "300182.SZ": {"sector": "影视动漫", "sw_keyword": "传媒"},
     "603366.SH": {"sector": "家电", "sw_keyword": "家用电器"},
     "600580.SH": {"sector": "电机", "sw_keyword": "电力设备"},
@@ -632,7 +672,7 @@ def advice_from_score(score):
 
 def main():
     print("=" * 50)
-    print("A股持仓追踪 · 综合报告生成 (v4 早晚报合并)")
+    print("A-Stock-Daily · 综合报告生成 (v6)")
     print(f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 50)
 
@@ -798,9 +838,161 @@ def main():
     print("  生成下一交易日关注重点...")
     focus_points = generate_focus_points(all_stocks, sectors)
 
+    # 4.1 a-stock-data 增强数据（V3.1 多维度，按配置开关）
+    print("[4.1/6] a-stock-data 数据增强...")
+    cfg = CONFIG_MODULES
+
+    # 批量：腾讯财经估值
+    valuation_data = {}
+    if cfg.get("valuation", True):
+        codes_list = [s["code"] for s in all_stocks]
+        valuation_data = fetch_tencent_valuation(codes_list)
+        print(f"  腾讯估值: {len(valuation_data)} 只")
+    else:
+        print("  [SKIP] 腾讯估值（配置关闭）")
+
+    # 批量：行业板块排名
+    industry_ranking = {}
+    if cfg.get("industry_ranking", True):
+        industry_ranking = fetch_industry_ranking(20)
+        print(f"  行业排名: TOP {len(industry_ranking.get('top',[]))} / BOT {len(industry_ranking.get('bottom',[]))}")
+    else:
+        print("  [SKIP] 行业排名（配置关闭）")
+
+    # 批量：财联社快讯
+    cls_news = []
+    if cfg.get("cls_telegraph", True):
+        cls_news = fetch_cls_telegraph(REPORT_CONFIG.get("parameters", {}).get("telegraph_count", 30))
+        print(f"  财联社快讯: {len(cls_news)} 条")
+    else:
+        print("  [SKIP] 财联社快讯（配置关闭）")
+
+    # 批量：同花顺热点
+    hot_stocks_data = []
+    if cfg.get("hot_stocks", True):
+        hot_stocks_data = fetch_ths_hot_reason()
+        print(f"  同花顺热点: {len(hot_stocks_data)} 只强势股")
+    else:
+        print("  [SKIP] 同花顺热点（配置关闭）")
+
+    # 逐股增强（带超时保护）
+    trade_date_dash = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:8]}"  # 20260521 → 2026-05-21
+    for s in all_stocks:
+        code = s["code"]
+        name = s["name"]
+        nc = normalize_code(code)
+
+        # 估值（从批量结果取）
+        s["valuation"] = valuation_data.get(nc, {})
+
+        # 概念板块
+        if cfg.get("concept", True):
+            print(f"  {name}: 概念板块...")
+            try:
+                s["concept"] = fetch_baidu_concept(code)
+            except Exception as e:
+                print(f"    [WARN] 概念板块失败: {e}")
+                s["concept"] = {}
+        else:
+            s["concept"] = {}
+
+        # 120日资金流（只取摘要）
+        print(f"  {name}: 120日资金流...")
+        try:
+            flow_120d = fetch_fund_flow_120d(code)
+            s["fund_flow_120d"] = flow_120d
+            if flow_120d:
+                recent_10 = [d["main_net"] for d in flow_120d[-10:]]
+                recent_20 = [d["main_net"] for d in flow_120d[-20:]]
+                recent_60 = [d["main_net"] for d in flow_120d[-60:]]
+                s["fund_trend"] = {
+                    "d10_net": sum(recent_10),
+                    "d20_net": sum(recent_20),
+                    "d60_net": sum(recent_60),
+                    "d10_avg": sum(recent_10) / len(recent_10) if recent_10 else 0,
+                    "recent_days": [(d["main_net"], d["date"][:10]) for d in flow_120d[-20:]],
+                }
+            else:
+                s["fund_trend"] = {}
+        except Exception as e:
+            print(f"    [WARN] 120日资金流失败: {e}")
+            s["fund_trend"] = {}
+
+        # 融资融券
+        print(f"  {name}: 融资融券...")
+        try:
+            s["margin"] = fetch_margin_trading(code, page_size=5)
+        except Exception as e:
+            print(f"    [WARN] 融资融券失败: {e}")
+            s["margin"] = []
+
+        # 股东户数
+        print(f"  {name}: 股东户数...")
+        try:
+            s["holders"] = fetch_holder_num_change(code, page_size=5)
+        except Exception as e:
+            print(f"    [WARN] 股东户数失败: {e}")
+            s["holders"] = []
+
+        # 分红历史
+        try:
+            s["dividends"] = fetch_dividend_history(code, page_size=5)
+        except Exception as e:
+            print(f"    [WARN] 分红历史失败: {e}")
+            s["dividends"] = []
+
+        # 解禁预警（未来90天）
+        try:
+            s["lockup"] = fetch_lockup_expiry(code, trade_date_dash)
+        except Exception as e:
+            print(f"    [WARN] 解禁预警失败: {e}")
+            s["lockup"] = {}
+
+        # 龙虎榜（最近60天）
+        try:
+            s["dragon_tiger"] = fetch_dragon_tiger(code, trade_date_dash)
+        except Exception as e:
+            print(f"    [WARN] 龙虎榜失败: {e}")
+            s["dragon_tiger"] = {}
+
+        # F10 基础信息
+        try:
+            s["stock_info"] = fetch_eastmoney_stock_info(code)
+        except Exception as e:
+            print(f"    [WARN] F10基础信息失败: {e}")
+            s["stock_info"] = {}
+
+        # 日内资金流
+        try:
+            s["fund_minute"] = fetch_fund_flow_minute(code)
+        except Exception as e:
+            print(f"    [WARN] 日内资金流失败: {e}")
+            s["fund_minute"] = []
+
+        # 大宗交易
+        try:
+            s["block_trade"] = fetch_block_trade(code, page_size=5)
+        except Exception as e:
+            print(f"    [WARN] 大宗交易失败: {e}")
+            s["block_trade"] = []
+
+        # 巨潮公告
+        try:
+            s["announcements"] = fetch_cninfo_announcements(code, page_size=10)
+        except Exception as e:
+            print(f"    [WARN] 巨潮公告失败: {e}")
+            s["announcements"] = []
+
+        # mootdx 财务快照
+        try:
+            s["mootdx_finance"] = fetch_mootdx_finance(code)
+        except Exception as e:
+            print(f"    [WARN] mootdx财务失败: {e}")
+            s["mootdx_finance"] = {}
+
     # 5. 生成HTML
     print("[5/6] 生成HTML报告...")
-    html = build_html(all_stocks, market_indices, sectors, focus_points)
+    html = build_html(all_stocks, market_indices, sectors, focus_points, industry_ranking, cls_news, hot_stocks_data)
     chinese_date = get_chinese_date(trade_date)
     report_filename = f"{chinese_date}交易日综合报告.html"
     report_path = REPORTS_DIR / report_filename
@@ -812,7 +1004,316 @@ def main():
 
 # ============ HTML 生成 ============
 
-def build_html(stocks, market_indices, sectors, focus_points):
+def _fmt_ye(val):
+    """元→亿元，保留2位"""
+    try:
+        return f"{float(val)/1e8:.2f}亿"
+    except (TypeError, ValueError):
+        return "—"
+
+def get_valuation_cell(s):
+    """生成PE/PB/市值单元格"""
+    v = s.get("valuation", {})
+    pe = v.get("pe_ttm", 0)
+    pb = v.get("pb", 0)
+    mcap = v.get("mcap_yi", 0)
+    if not pe and not pb and not mcap:
+        return '<span class="dim">—</span>'
+    parts = []
+    if pe and pe > 0:
+        pe_color = "#FF4444" if pe > 50 else ("#F59E0B" if pe > 20 else "#10B981")
+        parts.append(f'<span class="val-stat" style="color:{pe_color}">PE {pe:.1f}</span>')
+    if pb and pb > 0:
+        pb_color = "#FF4444" if pb > 5 else ("#F59E0B" if pb > 2 else "#10B981")
+        parts.append(f'<span class="val-stat" style="color:{pb_color}">PB {pb:.2f}</span>')
+    if mcap and mcap > 0:
+        parts.append(f'<span class="val-stat dim">市值 {mcap:.0f}亿</span>')
+    return '<div class="val-cell">' + '<br>'.join(parts) + '</div>'
+
+def _build_industry_ranking(ir):
+    """构建行业板块排名HTML"""
+    if not ir or not ir.get("top"):
+        return ''
+    html = '<div class="section-header">🏆 行业板块排名（TOP20 ↑ / BOTTOM20 ↓）</div>'
+    html += '<div class="industry-ranking-grid">'
+    # TOP 列表
+    html += '<div class="ir-column"><div class="ir-col-title ir-top-title">🚀 涨幅领先</div>'
+    for r in ir["top"][:10]:
+        chg = r.get("change_pct", 0)
+        c = "#FF4444" if chg >= 0 else "#00CC66"
+        html += f'<div class="ir-row"><span class="ir-rank">{r["rank"]}</span><span class="ir-name">{r["name"]}</span><span style="color:{c};font-weight:600">{"+" if chg>=0 else ""}{chg:.2f}%</span></div>'
+    html += '</div>'
+    # BOTTOM 列表
+    html += '<div class="ir-column"><div class="ir-col-title ir-bot-title">📉 跌幅居前</div>'
+    for r in ir["bottom"][:10]:
+        chg = r.get("change_pct", 0)
+        c = "#FF4444" if chg >= 0 else "#00CC66"
+        html += f'<div class="ir-row"><span class="ir-rank">{r["rank"]}</span><span class="ir-name">{r["name"]}</span><span style="color:{c};font-weight:600">{"+" if chg>=0 else ""}{chg:.2f}%</span></div>'
+    html += '</div></div>'
+    return html
+
+def _build_cls_telegraph(cls_news):
+    """构建财联社快讯HTML"""
+    if not cls_news:
+        return ''
+    html = '<div class="section-header">⚡ 财联社实时快讯</div><div class="cls-telegraph">'
+    for item in cls_news[:12]:
+        title = item.get("title", "") or item.get("content", "")
+        if not title:
+            continue
+        t = item.get("time", "")
+        if isinstance(t, (int, float)):
+            from datetime import datetime as _dt
+            t = _dt.fromtimestamp(t).strftime("%H:%M")
+        elif isinstance(t, str):
+            t = t[:16].replace("T", " ")
+        else:
+            t = ""
+        html += f'<div class="cls-item"><span class="cls-time">{t}</span><span class="cls-text">{title[:80]}</span></div>'
+    html += '</div>'
+    return html
+
+def _build_enriched_card(s):
+    """构建逐股增强数据，按 report_config.json 配置条件渲染"""
+    html = ""
+    cfg = CONFIG_MODULES  # 模块级变量引用
+    
+    # 估值
+    v = s.get("valuation", {})
+    pe = v.get("pe_ttm", 0)
+    pb = v.get("pb", 0)
+    mcap = v.get("mcap_yi", 0)
+    turnover = v.get("turnover_pct", 0)
+    amp = v.get("amplitude_pct", 0)
+    vol_ratio = v.get("vol_ratio", 0)
+    
+    if pe or pb or mcap:
+        html += '<div class="section-title">📊 估值快照</div>'
+        html += '<div class="enrich-grid enrich-grid-4">'
+        if pe and pe > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">PE(TTM)</span><span class="ei-val">{pe:.1f}</span></div>'
+        if pb and pb > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">PB</span><span class="ei-val">{pb:.2f}</span></div>'
+        if mcap and mcap > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">总市值</span><span class="ei-val">{mcap:.0f}亿</span></div>'
+        if turnover > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">换手率</span><span class="ei-val">{turnover:.2f}%</span></div>'
+        if amp > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">振幅</span><span class="ei-val">{amp:.2f}%</span></div>'
+        if vol_ratio and vol_ratio > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">量比</span><span class="ei-val">{vol_ratio:.2f}</span></div>'
+        html += '</div>'
+    
+    # 概念板块
+    concept = s.get("concept", {})
+    concept_tags = concept.get("concept_tags", [])
+    if concept_tags:
+        html += '<div class="section-title">🔍 概念板块归属</div>'
+        html += '<div class="concept-tags">'
+        for tag in concept_tags[:8]:
+            html += f'<span class="concept-tag">{tag}</span>'
+        html += '</div>'
+    
+    # 120日资金流趋势
+    ft = s.get("fund_trend", {})
+    if ft and ft.get("d20_net", 0) != 0:
+        html += '<div class="section-title">📈 资金流趋势</div>'
+        d10 = ft.get("d10_net", 0)
+        d20 = ft.get("d20_net", 0)
+        d60 = ft.get("d60_net", 0)
+        d10_c = "#FF4444" if d10 >= 0 else "#00CC66"
+        d20_c = "#FF4444" if d20 >= 0 else "#00CC66"
+        d60_c = "#FF4444" if d60 >= 0 else "#00CC66"
+        html += '<div class="enrich-grid enrich-grid-3">'
+        html += f'<div class="enrich-item"><span class="ei-label">近10日主力</span><span class="ei-val" style="color:{d10_c}">{fmt_wan(d10)}万</span></div>'
+        html += f'<div class="enrich-item"><span class="ei-label">近20日主力</span><span class="ei-val" style="color:{d20_c}">{fmt_wan(d20)}万</span></div>'
+        html += f'<div class="enrich-item"><span class="ei-label">近60日主力</span><span class="ei-val" style="color:{d60_c}">{fmt_wan(d60)}万</span></div>'
+        html += '</div>'
+        
+        # 近20日迷你趋势条
+        recent_days = ft.get("recent_days", [])
+        if recent_days:
+            max_abs = max(abs(d[0]) for d in recent_days) if recent_days else 1
+            if max_abs == 0:
+                max_abs = 1
+            html += '<div class="fund-trend-bar">'
+            for d in recent_days:
+                val = d[0]
+                pct = min(abs(val) / max_abs * 100, 100)
+                bar_c = "#FF4444" if val >= 0 else "#00CC66"
+                bar_w = max(pct, 3)
+                html += f'<div class="ft-bar-wrap" title="{d[1]}: {fmt_wan(val)}万"><div class="ft-bar" style="width:{bar_w:.0f}%;background:{bar_c}"></div></div>'
+            html += '</div>'
+    
+    # 融资融券
+    margin = s.get("margin", [])
+    if margin:
+        latest = margin[0]
+        html += '<div class="section-title">💳 融资融券（最新）</div>'
+        rzye = latest.get("rzye", 0)
+        rzmre = latest.get("rzmre", 0)
+        rzche = latest.get("rzche", 0)
+        rqye = latest.get("rqye", 0)
+        html += '<div class="enrich-grid enrich-grid-4">'
+        html += f'<div class="enrich-item"><span class="ei-label">融资余额</span><span class="ei-val">{fmt_yi(rzye)}亿</span></div>'
+        html += f'<div class="enrich-item"><span class="ei-label">融资买入</span><span class="ei-val">{fmt_wan(rzmre)}万</span></div>'
+        html += f'<div class="enrich-item"><span class="ei-label">融资偿还</span><span class="ei-val">{fmt_wan(rzche)}万</span></div>'
+        html += f'<div class="enrich-item"><span class="ei-label">融券余额</span><span class="ei-val">{fmt_wan(rqye)}万</span></div>'
+        html += '</div>'
+    
+    # 股东户数
+    holders = s.get("holders", [])
+    if holders:
+        html += '<div class="section-title">👥 股东户数与筹码集中度</div>'
+        html += '<div class="holder-list">'
+        for h in holders[:4]:
+            ratio = h.get("change_ratio", 0)
+            arrow = "🔺集中" if ratio < 0 else "🔻分散" if ratio > 0 else "→"
+            c = "#FF4444" if ratio < 0 else ("#00CC66" if ratio > 0 else "#8B949E")
+            html += f'<div class="holder-row"><span class="hl-date">{h["date"]}</span><span class="hl-num">{h["holder_num"]:,}户</span><span style="color:{c};font-size:11px">{arrow} {abs(ratio):.1f}%</span><span class="hl-avg">户均{h["avg_shares"]:,.0f}股</span></div>'
+        html += '</div>'
+    
+    # 解禁预警
+    lockup = s.get("lockup", {})
+    upcoming = lockup.get("upcoming", [])
+    if upcoming:
+        html += '<div class="section-title">⚠️ 解禁预警（未来90天）</div>'
+        for lu in upcoming[:3]:
+            html += f'<div class="lockup-warn">📅 {lu["date"]} | {lu.get("type","解禁")} | {lu.get("shares",0)/10000:.0f}万股 (占{lu.get("ratio",0):.1f}%)</div>'
+    
+    # 龙虎榜
+    dt = s.get("dragon_tiger", {})
+    dt_records = dt.get("records", [])
+    if dt_records:
+        html += '<div class="section-title">🐉 龙虎榜（最近）</div>'
+        for r in dt_records[:3]:
+            nb = r.get("net_buy_wan", 0)
+            nc = "#FF4444" if nb >= 0 else "#00CC66"
+            html += f'<div class="dt-row">{r["date"]} | {r["reason"][:30]} | <span style="color:{nc};font-weight:600">净买 {nb:,.0f}万</span> | 换手 {r.get("turnover_pct",0):.1f}%</div>'
+        inst = dt.get("institution", {})
+        if inst.get("net_amt", 0):
+            ic = "#FF4444" if inst["net_amt"] >= 0 else "#00CC66"
+            html += f'<div class="dt-inst">🏦 机构席位：买 ¥{inst.get("buy_amt",0):,.0f}万 / 卖 ¥{inst.get("sell_amt",0):,.0f}万 / <span style="color:{ic}">净 {inst["net_amt"]:,.0f}万</span></div>'
+    
+    # 分红历史
+    dividends = s.get("dividends", [])
+    if dividends:
+        html += '<div class="section-title">🧧 分红送转（最近）</div>'
+        html += '<div class="dividend-list">'
+        for d in dividends[:3]:
+            bonus = d.get("bonus_rmb", 0)
+            trans = d.get("transfer_ratio", 0)
+            parts = []
+            if bonus > 0:
+                parts.append(f"派息 ¥{bonus}/股")
+            if trans > 0:
+                parts.append(f"送转 {trans:.1f}股")
+            info = " | ".join(parts) if parts else "—"
+            html += f'<div class="dividend-row"><span>{d["date"]}</span><span>{info}</span></div>'
+        html += '</div>'
+    
+    # F10 基础信息
+    si = s.get("stock_info", {})
+    if si:
+        html += '<div class="section-title">📋 F10 基础信息</div>'
+        html += '<div class="enrich-grid enrich-grid-4">'
+        if si.get("industry"):
+            html += f'<div class="enrich-item"><span class="ei-label">行业</span><span class="ei-val" style="font-size:12px">{si["industry"]}</span></div>'
+        ts = si.get("total_shares", 0)
+        if ts > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">总股本</span><span class="ei-val">{ts/1e8:.2f}亿</span></div>'
+        fs = si.get("float_shares", 0)
+        if fs > 0:
+            html += f'<div class="enrich-item"><span class="ei-label">流通股</span><span class="ei-val">{fs/1e8:.2f}亿</span></div>'
+        if si.get("list_date"):
+            html += f'<div class="enrich-item"><span class="ei-label">上市日期</span><span class="ei-val" style="font-size:12px">{si["list_date"]}</span></div>'
+        html += '</div>'
+    
+    # 日内资金流
+    fund_minute = s.get("fund_minute", [])
+    if fund_minute and len(fund_minute) >= 2:
+        html += '<div class="section-title">⏱️ 日内资金流</div>'
+        # 计算累计主力净流入
+        cum_main = 0
+        vals = []
+        for fm in fund_minute[-60:]:
+            cum_main += fm.get("main_net", 0)
+            vals.append(fm.get("main_net", 0))
+        max_abs = max(abs(v) for v in vals) if vals else 1
+        if max_abs == 0: max_abs = 1
+        cum_c = "#FF4444" if cum_main >= 0 else "#00CC66"
+        html += f'<div style="margin-bottom:4px;font-size:12px">累计主力净流入: <b style="color:{cum_c}">{fmt_wan(cum_main)}万</b></div>'
+        html += '<div class="fund-trend-bar">'
+        for v in vals:
+            bar_c = "#FF4444" if v >= 0 else "#00CC66"
+            bar_h = max(abs(v) / max_abs * 100, 5)
+            html += f'<div class="ft-bar-wrap"><div class="ft-bar" style="height:{bar_h:.0f}%;background:{bar_c}"></div></div>'
+        html += '</div>'
+    
+    # 大宗交易
+    bt = s.get("block_trade", [])
+    if bt:
+        html += '<div class="section-title">🤝 大宗交易（最近）</div>'
+        for t in bt[:3]:
+            prem = t.get("premium_pct", 0)
+            pc = "#FF4444" if prem >= 0 else "#00CC66"
+            html += f'<div class="dt-row">{t["date"]} | 价 {t["price"]:.2f} | <span style="color:{pc}">溢价 {prem:+.1f}%</span> | {t.get("amount",0)/1e4:.0f}万</div>'
+    
+    # 巨潮公告
+    anns = s.get("announcements", [])
+    if anns:
+        html += '<div class="section-title">📣 最新公告（巨潮）</div>'
+        for a in anns[:5]:
+            ann_date = a.get("date", "")
+            if isinstance(ann_date, (int, float)):
+                try:
+                    ts = ann_date / 1000 if ann_date > 1e12 else ann_date
+                    ann_date = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                except (ValueError, OSError):
+                    ann_date = str(ann_date)[:10]
+            else:
+                ann_date = str(ann_date)[:10]
+            html += f'<div class="ann-item"><span class="ann-type">[{a.get("type","公告")}]</span><span class="ann-title">{str(a.get("title",""))[:50]}</span><span class="ann-date">{ann_date}</span></div>'
+    
+    # mootdx 财务快照
+    fin = s.get("mootdx_finance", {})
+    if fin:
+        html += '<div class="section-title">📊 财务快照（最近季报）</div>'
+        html += '<div class="enrich-grid enrich-grid-4">'
+        eps = fin.get("每股收益", 0)
+        if eps: html += f'<div class="enrich-item"><span class="ei-label">EPS</span><span class="ei-val">{eps}</span></div>'
+        bvps = fin.get("每股净资产", 0)
+        if bvps: html += f'<div class="enrich-item"><span class="ei-label">每股净资产</span><span class="ei-val">{bvps}</span></div>'
+        roe = fin.get("净资产收益率", 0)
+        if roe: html += f'<div class="enrich-item"><span class="ei-label">ROE</span><span class="ei-val">{roe:.2f}%</span></div>'
+        rev = fin.get("营业收入", 0)
+        if rev: html += f'<div class="enrich-item"><span class="ei-label">营收</span><span class="ei-val">{fmt_yi(rev)}亿</span></div>'
+        netp = fin.get("净利润", 0)
+        if netp: html += f'<div class="enrich-item"><span class="ei-label">净利润</span><span class="ei-val">{fmt_yi(netp)}亿</span></div>'
+        rev_g = fin.get("营业收入同比增长", 0)
+        if rev_g: html += f'<div class="enrich-item"><span class="ei-label">营收同比</span><span class="ei-val" style="color:{"#FF4444" if rev_g > 0 else "#00CC66"}">{rev_g:+.2f}%</span></div>'
+        np_g = fin.get("净利润同比增长", 0)
+        if np_g: html += f'<div class="enrich-item"><span class="ei-label">净利润同比</span><span class="ei-val" style="color:{"#FF4444" if np_g > 0 else "#00CC66"}">{np_g:+.2f}%</span></div>'
+        html += '</div>'
+    
+    return html
+
+def _build_hot_stocks(hot_data):
+    """构建同花顺今日强势股 + 题材归因HTML"""
+    if not hot_data:
+        return '<div class="section-header">🔥 今日强势股 · 题材归因</div><p class="no-data" style="padding:0 20px">今日暂无强势股数据</p>'
+    html = '<div class="section-header">🔥 今日强势股 · 题材归因（同花顺）</div>'
+    html += '<div class="hot-stocks-grid">'
+    for r in hot_data[:30]:
+        name = r.get("name", "")
+        reason = r.get("reason", "")[:40]
+        chg = r.get("change_pct", 0)
+        cc = "#FF4444" if chg >= 0 else "#00CC66"
+        html += f'<div class="hot-card"><div class="hot-name">{name}</div><div class="hot-change" style="color:{cc}">{"+" if chg>=0 else ""}{chg:.1f}%</div><div class="hot-reason">{reason}</div></div>'
+    html += '</div>'
+    return html
+
+def build_html(stocks, market_indices, sectors, focus_points, industry_ranking=None, cls_news=None, hot_stocks_data=None):
     trade_date = get_latest_trade_date()
     chinese_date = get_chinese_date(trade_date)
     fetch_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -951,6 +1452,7 @@ def build_html(stocks, market_indices, sectors, focus_points):
             <div class="compare-row"><span class="compare-label">成本</span><span class="compare-val">¥{s["cost"]:.3f}</span></div>
             <div class="compare-row"><span class="compare-label">现价</span><span class="compare-val" style="color:{prc_c}">¥{price:.3f}</span></div>
           </td>
+          <td class="valuation-cell">{get_valuation_cell(s)}</td>
           <td class="change-cell">
             <div class="change-row">
               <span class="change-label">涨跌</span><span class="change-val">{chg_display} {daily_pnl_display}</span>
@@ -1294,6 +1796,8 @@ def build_html(stocks, market_indices, sectors, focus_points):
             <div class="section-title">💰 资金流向</div>
             {mf_html}
             
+            ''' + _build_enriched_card(s) + f'''
+            
             <div class="section-title">📰 资讯情绪分析</div>
             {sentiment_bar_html}
             <div class="news-section">{news_html}</div>
@@ -1307,7 +1811,7 @@ def build_html(stocks, market_indices, sectors, focus_points):
 
     return f'''<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>{chinese_date}交易日综合报告</title>
+<title>A-Stock-Daily · {chinese_date}交易日综合报告</title>
 <style>
 *,*::before,*::after{{box-sizing:border-box;margin:0;padding:0}}
 :root{{
@@ -1521,6 +2025,84 @@ body{{font-family:'Noto Sans SC','PingFang SC',-apple-system,sans-serif;backgrou
 
 /* 折叠JS */
 .card-detail.open{{display:block !important}}
+
+/* === v5 a-stock-data 增强样式 === */
+
+/* 估值单元格 */
+.valuation-cell{{min-width:90px;vertical-align:middle;font-size:12px}}
+.val-cell{{display:flex;flex-direction:column;gap:2px}}
+.val-stat{{font-weight:600}}
+
+/* 行业排名 */
+.industry-ranking-grid{{display:grid;grid-template-columns:1fr 1fr;gap:16px}}
+@media(max-width:768px){{.industry-ranking-grid{{grid-template-columns:1fr}}}}
+.ir-column{{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:16px;box-shadow:var(--shadow)}}
+.ir-col-title{{font-size:14px;font-weight:700;margin-bottom:12px;padding-bottom:8px;border-bottom:2px solid var(--border)}}
+.ir-top-title{{color:#EF4444}}
+.ir-bot-title{{color:#10B981}}
+.ir-row{{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--bg-tertiary);font-size:13px}}
+.ir-rank{{width:28px;text-align:center;color:var(--text-muted);font-size:12px;font-weight:600;background:var(--bg-tertiary);border-radius:4px;padding:2px 0}}
+.ir-name{{flex:1;font-weight:500}}
+
+/* 财联社快讯 */
+.cls-telegraph{{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:14px 18px;box-shadow:var(--shadow);max-height:400px;overflow-y:auto}}
+.cls-item{{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--bg-tertiary);font-size:13px}}
+.cls-item:last-child{{border-bottom:none}}
+.cls-time{{flex-shrink:0;color:var(--accent);font-size:11px;font-weight:600;font-family:monospace;min-width:80px}}
+.cls-text{{color:var(--text-secondary);line-height:1.5}}
+
+/* 增强卡片通用 */
+.enrich-grid{{display:grid;gap:8px;margin-bottom:8px}}
+.enrich-grid-4{{grid-template-columns:repeat(4,1fr)}}
+.enrich-grid-3{{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:600px){{.enrich-grid-4{{grid-template-columns:repeat(2,1fr)}}.enrich-grid-3{{grid-template-columns:repeat(2,1fr)}}}}
+.enrich-item{{background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:8px 12px;text-align:center}}
+.ei-label{{display:block;font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px}}
+.ei-val{{font-size:14px;font-weight:700}}
+
+/* 概念标签 */
+.concept-tags{{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}}
+.concept-tag{{font-size:11px;padding:4px 10px;background:var(--primary-light);color:var(--primary);border-radius:12px;font-weight:500;white-space:nowrap}}
+
+/* 资金流趋势条 */
+.fund-trend-bar{{display:flex;gap:1px;height:24px;align-items:flex-end;margin-top:6px}}
+.ft-bar-wrap{{flex:1;display:flex;align-items:flex-end;height:100%}}
+.ft-bar{{min-height:2px;border-radius:1px;transition:height .3s}}
+
+/* 股东户数 */
+.holder-list{{display:flex;flex-direction:column;gap:4px}}
+.holder-row{{display:flex;align-items:center;gap:12px;font-size:12px;padding:6px 10px;background:var(--bg-card);border-radius:8px;border:1px solid var(--border)}}
+.hl-date{{color:var(--text-muted);font-family:monospace;min-width:70px}}
+.hl-num{{font-weight:600;color:var(--text-primary)}}
+.hl-avg{{color:var(--text-muted);margin-left:auto}}
+
+/* 解禁预警 */
+.lockup-warn{{font-size:12px;padding:8px 12px;background:#FEF3C7;border-left:3px solid #D97706;border-radius:0 8px 8px 0;margin-bottom:4px;color:#92400E}}
+
+/* 龙虎榜 */
+.dt-row{{font-size:12px;padding:4px 0;border-bottom:1px dashed var(--border);color:var(--text-secondary)}}
+.dt-inst{{font-size:12px;padding:6px 10px;background:var(--bg-tertiary);border-radius:8px;margin-top:4px;color:var(--text-secondary)}}
+
+/* 分红 */
+.dividend-list{{display:flex;flex-direction:column;gap:4px}}
+.dividend-row{{display:flex;gap:16px;font-size:12px;padding:4px 10px;background:var(--accent-light);border-radius:6px;color:var(--text-secondary)}}
+
+/* 同花顺热点 */
+.hot-stocks-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}}
+.hot-card{{background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow);transition:all .2s}}
+.hot-card:hover{{border-color:#F59E0B;transform:translateY(-2px)}}
+.hot-name{{font-size:14px;font-weight:700;color:var(--text-primary)}}
+.hot-change{{font-size:18px;font-weight:700;margin:4px 0}}
+.hot-reason{{font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+
+/* 公告 */
+.ann-item{{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--bg-card);border-radius:8px;border:1px solid var(--border);margin-bottom:4px;font-size:12px}}
+.ann-type{{flex-shrink:0;color:var(--primary);font-weight:600;font-size:11px}}
+.ann-title{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}}
+.ann-date{{flex-shrink:0;color:var(--text-muted);font-size:11px}}
+
+/* 更新风险提示样式 */
+.advisory-br{{display:block;margin-top:6px}}
 </style>
 <script>
 function toggleCard(id){{
@@ -1538,7 +2120,7 @@ function toggleCard(id){{
 </script>
 </head><body>
 <div class="hero"><div class="hero-top"><div><div class="hero-title">📊 {chinese_date} 交易日综合报告</div>
-<div class="hero-sub">报告生成：{fetch_time} &nbsp;|&nbsp; 数据源：新浪财经/东方财富/Tushare Pro（多源冗余）</div></div>
+<div class="hero-sub">A-Stock-Daily v6 &nbsp;|&nbsp; 报告生成：{fetch_time} &nbsp;|&nbsp; 数据源：新浪财经/东方财富/Tushare Pro/a-stock-data（多源冗余）</div></div>
 <div class="hero-badge"><strong>{chinese_date}</strong>综合报告</div></div></div>
 <div class="market-bar">{mi_html}</div>
 <div class="summary-bar">
@@ -1552,7 +2134,7 @@ function toggleCard(id){{
   <div class="section-header">📋 持仓总览</div>
   <div class="table-wrap"><table class="overview-table">
     <thead><tr>
-      <th>建议</th><th>股票</th><th>持仓</th><th>成本/现价</th><th>涨跌 / 盈亏</th><th>主力资金</th>
+      <th>建议</th><th>股票</th><th>持仓</th><th>成本/现价</th><th>PE/PB</th><th>涨跌 / 盈亏</th><th>主力资金</th>
     </tr></thead>
     <tbody>{rows_html}</tbody>
   </table></div>
@@ -1562,13 +2144,19 @@ function toggleCard(id){{
   <div class="section-header">🏭 板块情绪概览</div>
   <div class="sector-grid">{sector_overview_html}</div>
   
+  {_build_industry_ranking(industry_ranking)}
+  
+  {_build_hot_stocks(hot_stocks_data)}
+  
   <div class="section-header">📈 逐股深度分析 <span style="font-size:12px;color:var(--text-2);font-weight:400">（点击卡片展开详情）</span></div>
   <div class="cards-container">{cards_html}</div>
   
   <div class="section-header">🎯 下一交易日关注重点</div>
   <div class="focus-section">{focus_html}</div>
   
-  <div class="disclaimer">⚠️ <strong>风险提示：</strong>本报告由 AI 自动生成（早晚报合并版），仅供参考，不构成任何投资建议。股市有风险，投资须谨慎。行情数据及技术指标基于新浪财经/东方财富日K线本地计算，资金流向（含分级）来自东方财富/AKShare，板块数据为申万行业分类，资讯来自东方财富。历史表现不代表未来收益。</div>
+  {_build_cls_telegraph(cls_news)}
+  
+  <div class="disclaimer">⚠️ <strong>风险提示：</strong>本报告由 AI 自动生成（v5 a-stock-data增强版），仅供参考，不构成任何投资建议。股市有风险，投资须谨慎。行情数据及技术指标基于新浪财经/东方财富日K线本地计算，资金流向（含分级）来自东方财富/AKShare，估值（PE/PB）来自腾讯财经，板块数据为申万行业分类，行业排名/融资融券/解禁/龙虎榜/股东户数/概念板块来自 a-stock-data V3.1，资讯来自东方财富。历史表现不代表未来收益。</div>
 </div></body></html>'''
 
 

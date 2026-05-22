@@ -13,8 +13,8 @@ import sys
 import argparse
 from pathlib import Path
 
-TASK_NAME = "StockTrackerDailyReport"
-PYTHON_EXE = r"C:\Users\Administrator\.workbuddy\binaries\python\versions\3.13.12\python.exe"
+TASK_NAME = "AStockDailyReport"
+PYTHON_EXE = r"C:\Users\Administrator\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
 MAIN_SCRIPT = str(Path(__file__).parent / "main.py")
 # 定时规则：工作日（一到五）07:30
 SCHEDULE_TIME = "07:30"
